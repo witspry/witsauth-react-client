@@ -329,4 +329,90 @@ describe('AuthProvider, useAuth, AuthCallback & WitsAuthTestProvider', () => {
       locallyRevoked: true,
     });
   });
+
+  it('lets AuthCallback onSuccess take precedence over config.redirectRoute and uses redirectRoute when code is absent', async () => {
+    window.localStorage.setItem('witsauth_state', 'state-cb-1');
+    window.localStorage.setItem('witsauth_code_verifier', 'verifier-cb-1');
+    window.localStorage.setItem('witsauth_return_to', '/console/applications');
+    window.history.replaceState(null, '', '/auth/callback?code=code-cb-1&state=state-cb-1');
+
+    const assignMock = vi.fn();
+    const originalLocation = window.location;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: {
+        ...originalLocation,
+        get search() {
+          return originalLocation.search;
+        },
+        get hash() {
+          return originalLocation.hash;
+        },
+        assign: assignMock,
+      },
+    });
+
+    try {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            access_token: makeJwt({ sub: 'u1' }),
+            refresh_token: 'refresh-cb-1',
+            token_type: 'Bearer',
+            expires_in: 3600,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+
+      const onSuccess = vi.fn();
+      render(
+        <AuthProvider
+          config={{
+            clientId: 'spa-client',
+            authorizationEndpoint: 'https://auth.example.com/auth/authorize',
+            tokenEndpoint: 'https://auth.example.com/auth/oauth/token',
+            redirectUri: 'https://app.example.com/auth/callback',
+            redirectRoute: '/console/dashboard',
+          }}
+        >
+          <AuthCallback onSuccess={onSuccess} />
+        </AuthProvider>,
+      );
+
+      await waitFor(() => {
+        expect(onSuccess).toHaveBeenCalledTimes(1);
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(assignMock).not.toHaveBeenCalled();
+      expect(window.localStorage.getItem('witsauth_return_to')).toBe('/console/applications');
+
+      cleanup();
+      window.localStorage.clear();
+      window.history.replaceState(null, '', '/auth/callback');
+
+      render(
+        <AuthProvider
+          config={{
+            clientId: 'spa-client',
+            authorizationEndpoint: 'https://auth.example.com/auth/authorize',
+            tokenEndpoint: 'https://auth.example.com/auth/oauth/token',
+            redirectUri: 'https://app.example.com/auth/callback',
+            redirectRoute: '/console/dashboard',
+          }}
+        >
+          <AuthCallback />
+        </AuthProvider>,
+      );
+
+      await waitFor(() => {
+        expect(assignMock).toHaveBeenCalledWith('/console/dashboard');
+      });
+    } finally {
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
+  });
 });

@@ -243,4 +243,49 @@ describe('AuthClient (@witsauth/react-client)', () => {
       }
     }
   });
+
+  it('posts returnTo in navigateToAccountManagement() using window.location.href by default, or resolved relative/absolute returnTo', async () => {
+    const client = new AuthClient({ ...config, redirectRoute: '/console/dashboard' });
+    window.localStorage.setItem(STORAGE_KEYS.REFRESH_TOKEN, 'refresh-123');
+    window.history.replaceState(null, '', '/console/applications?tab=keys');
+
+    const submitSpy = vi.spyOn(HTMLFormElement.prototype, 'submit').mockImplementation(() => {});
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({ csrfToken: 'csrf-tok-1' }), { status: 200 }),
+    );
+
+    const readLastSubmittedForm = () => {
+      const forms = document.querySelectorAll('form');
+      const form = forms[forms.length - 1] as HTMLFormElement;
+      const entries = Object.fromEntries(
+        Array.from(form.querySelectorAll('input')).map((el) => [el.name, el.value]),
+      );
+      const action = form.action;
+      form.remove();
+      return { action, entries };
+    };
+
+    // 1. Default returnTo uses current window.location.href
+    await client.navigateToAccountManagement();
+    let submitted = readLastSubmittedForm();
+    expect(submitSpy).toHaveBeenCalledTimes(1);
+    expect(submitted.action).toBe('https://auth.witspry.com/auth/account/session');
+    expect(submitted.entries).toEqual({
+      _csrf: 'csrf-tok-1',
+      refreshToken: 'refresh-123',
+      clientId: 'web-client-123',
+      redirectUri: 'https://app.example.com/callback',
+      returnTo: window.location.href,
+    });
+
+    // 2. Relative returnTo resolves against window.location.origin
+    await client.navigateToAccountManagement('/console/dashboard');
+    submitted = readLastSubmittedForm();
+    expect(submitted.entries['returnTo']).toBe(`${window.location.origin}/console/dashboard`);
+
+    // 3. Explicit absolute returnTo is forwarded as-is
+    await client.navigateToAccountManagement('https://app.example.com/custom');
+    submitted = readLastSubmittedForm();
+    expect(submitted.entries['returnTo']).toBe('https://app.example.com/custom');
+  });
 });

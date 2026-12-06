@@ -386,7 +386,31 @@ export class AuthClient {
     return isValid && !!this.getAccessToken();
   }
 
-  async navigateToAccountManagement(): Promise<void> {
+  private resolveAccountReturnTo(returnTo?: string): string {
+    const raw = typeof returnTo === 'string' ? returnTo.trim() : '';
+    if (raw.length > 0) {
+      if (raw.startsWith('/')) {
+        const safeRelative = sanitizeRelativeReturnTo(raw, this.getDefaultRedirectRoute());
+        return typeof window !== 'undefined' && window.location?.origin
+          ? new URL(safeRelative, window.location.origin).toString()
+          : safeRelative;
+      }
+      return raw;
+    }
+
+    if (typeof window !== 'undefined') {
+      if (window.location?.href && /^https?:\/\//i.test(window.location.href)) {
+        return window.location.href;
+      }
+      if (window.location?.origin) {
+        return new URL(this.getDefaultRedirectRoute(), window.location.origin).toString();
+      }
+    }
+
+    return '';
+  }
+
+  async navigateToAccountManagement(returnTo?: string): Promise<void> {
     const refreshToken = this.storage.getItem(STORAGE_KEYS.REFRESH_TOKEN);
     if (!refreshToken) {
       throw new Error('No refresh token available to access account management.');
@@ -424,6 +448,11 @@ export class AuthClient {
     addInput('refreshToken', refreshToken);
     addInput('clientId', this.config.clientId);
     addInput('redirectUri', this.config.redirectUri);
+
+    const resolvedReturnTo = this.resolveAccountReturnTo(returnTo);
+    if (resolvedReturnTo) {
+      addInput('returnTo', resolvedReturnTo);
+    }
 
     document.body.appendChild(form);
     form.submit();

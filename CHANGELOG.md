@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.5.0] - 2026-12-06
+
+### Added
+- **Account Management `returnTo` Support (`navigateToAccountManagement(returnTo?)`):** Added an optional `returnTo?: string` parameter to `AuthClient.navigateToAccountManagement(returnTo?)` and `useAuth().navigateToAccountManagement(returnTo?)` (across both SPA and BFF modes), defaulting to `window.location.href` and resolving relative paths cleanly against `window.location.origin`.
+
+### Fixed
+- **Callback `onSuccess` Precedence Over `redirectRoute`:** Updated `<AuthCallback onSuccess={...} />` to pass `{ skipRedirect: Boolean(onSuccess) }` into `handleCallback()`, preventing `config.redirectRoute` from firing a full-page `window.location.assign()` that would override custom `onSuccess` deep-link routing while preserving `config.redirectRoute` as the fallback when returning to the callback route without an authorization `code`.
+
 ## [1.4.2] - 2026-11-16
 
 ### Fixed

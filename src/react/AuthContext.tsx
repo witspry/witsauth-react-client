@@ -32,9 +32,13 @@ export interface AuthContextValue<TUser = UserInfo, TProfile = unknown> extends 
   readonly refreshSession: () => Promise<boolean>;
   readonly clearStaleSession: () => Promise<ClearStaleSessionResult>;
   readonly getToken: () => Promise<string | null>;
-  readonly navigateToAccountManagement: () => Promise<void>;
+  readonly navigateToAccountManagement: (returnTo?: string) => Promise<void>;
   readonly client: AuthClient | null;
-  readonly handleCallback: (code: string, state: string) => Promise<TokenInfo>;
+  readonly handleCallback: (
+    code: string,
+    state: string,
+    options?: { readonly skipRedirect?: boolean | undefined } | undefined,
+  ) => Promise<TokenInfo>;
 }
 
 const AuthContext = createContext<AuthContextValue<unknown, unknown> | null>(null);
@@ -239,14 +243,18 @@ const SpaAuthProvider = <TUser = UserInfo, TProfile = unknown>({
   );
 
   const handleCallback = useCallback(
-    async (code: string, state: string): Promise<TokenInfo> => {
+    async (
+      code: string,
+      state: string,
+      options?: { readonly skipRedirect?: boolean | undefined } | undefined,
+    ): Promise<TokenInfo> => {
       setAuthState((prev) => ({ ...prev, isLoading: true }));
       try {
         const tokens = await client.exchangeCodeForTokens(code, state);
         setAuthState({ isAuthenticated: true, isLoading: false, tokenInfo: tokens });
 
-        const storedReturnTo = client.consumeStoredReturnTo(config.redirectRoute || '/');
-        if (config.redirectRoute && typeof window !== 'undefined') {
+        if (!options?.skipRedirect && config.redirectRoute && typeof window !== 'undefined') {
+          const storedReturnTo = client.consumeStoredReturnTo(config.redirectRoute || '/');
           setTimeout(() => {
             window.location.assign(storedReturnTo);
           }, 0);
@@ -310,7 +318,7 @@ const SpaAuthProvider = <TUser = UserInfo, TProfile = unknown>({
   }, [client]);
 
   const navigateToAccountManagement = useCallback(
-    () => client.navigateToAccountManagement(),
+    (returnTo?: string) => client.navigateToAccountManagement(returnTo),
     [client],
   );
 
@@ -721,18 +729,36 @@ const BffAuthProvider = <TUser = UserInfo, TProfile = unknown>({
 
   const getToken = useCallback(async (): Promise<string | null> => null, []);
 
-  const navigateToAccountManagement = useCallback(async (): Promise<void> => {
+  const navigateToAccountManagement = useCallback(async (returnTo?: string): Promise<void> => {
     if (typeof window === 'undefined') {
       throw new Error('navigateToAccountManagement requires a browser environment.');
     }
+
+    const rawReturnTo = typeof returnTo === 'string' ? returnTo.trim() : '';
+    const resolvedReturnTo = rawReturnTo
+      ? rawReturnTo.startsWith('/')
+        ? new URL(sanitizeRelativeReturnTo(rawReturnTo, '/'), window.location.origin).toString()
+        : rawReturnTo
+      : window.location?.href && /^https?:\/\//i.test(window.location.href)
+        ? window.location.href
+        : '';
+
     if (config.accountManagementEndpoint) {
-      window.location.assign(config.accountManagementEndpoint);
+      const targetUrl = new URL(config.accountManagementEndpoint, window.location.origin);
+      if (resolvedReturnTo && !targetUrl.searchParams.has('return_to')) {
+        targetUrl.searchParams.set('return_to', resolvedReturnTo);
+      }
+      window.location.assign(targetUrl.toString());
       return;
     }
     const response = await invokeFetch(`${bffBasePath}/account-management`, {
       method: 'POST',
       credentials: 'same-origin',
-      headers: { Accept: 'application/json' },
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(resolvedReturnTo ? { returnTo: resolvedReturnTo } : {}),
     });
     if (response.ok) {
       const json = (await response.json().catch(() => ({}))) as {
