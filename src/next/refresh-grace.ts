@@ -1,5 +1,10 @@
-import type { BffAppScope } from './bff-security.js';
-import { computeSha256Base64Url } from './bff-security.js';
+import {
+  computeSha256Base64Url,
+  getExistingCookieChunkIndices,
+  splitBffCookieValue,
+  type BffAppScope,
+  type CookieReadableRequest,
+} from './bff-security.js';
 
 interface SettledRefreshEntry {
   readonly value: unknown;
@@ -231,6 +236,61 @@ export function serializeBffSetCookie(
   return parts.join('; ');
 }
 
+export function serializeBffSetCookieChunked(
+  name: string,
+  value: string,
+  options: BffCookieSerializeOptions & {
+    readonly existingRequest?: CookieReadableRequest | undefined;
+    readonly maxChunkBytes?: number | undefined;
+  },
+): string[] {
+  const { existingRequest, maxChunkBytes, ...cookieOptions } = options;
+  const entries = splitBffCookieValue(name, value, maxChunkBytes);
+  const existingIndices = getExistingCookieChunkIndices(existingRequest, name);
+  const clearOptions: BffCookieSerializeOptions = {
+    ...cookieOptions,
+    maxAgeSeconds: 0,
+  };
+  const out: string[] = [];
+
+  if (entries.length === 1 && entries[0]?.name === name) {
+    out.push(serializeBffSetCookie(name, value, cookieOptions));
+    for (const idx of existingIndices) {
+      out.push(serializeBffSetCookie(`${name}.${String(idx)}`, '', clearOptions));
+    }
+    return out;
+  }
+
+  out.push(serializeBffSetCookie(name, '', clearOptions));
+  for (const entry of entries) {
+    out.push(serializeBffSetCookie(entry.name, entry.value, cookieOptions));
+  }
+  for (const idx of existingIndices) {
+    if (idx >= entries.length) {
+      out.push(serializeBffSetCookie(`${name}.${String(idx)}`, '', clearOptions));
+    }
+  }
+  return out;
+}
+
+export function serializeBffDeleteCookie(
+  name: string,
+  options: Omit<BffCookieSerializeOptions, 'maxAgeSeconds'> & {
+    readonly existingRequest?: CookieReadableRequest | undefined;
+  },
+): string[] {
+  const { existingRequest, ...baseOptions } = options;
+  const clearOptions: BffCookieSerializeOptions = {
+    ...baseOptions,
+    maxAgeSeconds: 0,
+  };
+  const out = [serializeBffSetCookie(name, '', clearOptions)];
+  for (const idx of getExistingCookieChunkIndices(existingRequest, name)) {
+    out.push(serializeBffSetCookie(`${name}.${String(idx)}`, '', clearOptions));
+  }
+  return out;
+}
+
 export function applyRefreshedAuthCookies(
   headers: Pick<Headers, 'append'>,
   tokens: {
@@ -246,32 +306,36 @@ export function applyRefreshedAuthCookies(
     readonly defaultRefreshMaxAgeSeconds?: number | undefined;
     readonly cookiePath?: string | undefined;
     readonly sameSite?: 'Lax' | 'Strict' | undefined;
+    readonly existingRequest?: CookieReadableRequest | undefined;
   },
 ): void {
   const baseCookieOptions = {
     secure: config.secure,
     ...(config.cookiePath !== undefined ? { path: config.cookiePath } : {}),
     ...(config.sameSite !== undefined ? { sameSite: config.sameSite } : {}),
+    ...(config.existingRequest !== undefined ? { existingRequest: config.existingRequest } : {}),
   };
 
-  headers.append(
-    'set-cookie',
-    serializeBffSetCookie(config.accessCookieName, tokens.accessToken, {
-      ...baseCookieOptions,
-      maxAgeSeconds: Math.max(60, tokens.expiresInSeconds),
-    }),
-  );
+  for (const cookie of serializeBffSetCookieChunked(config.accessCookieName, tokens.accessToken, {
+    ...baseCookieOptions,
+    maxAgeSeconds: Math.max(60, tokens.expiresInSeconds),
+  })) {
+    headers.append('set-cookie', cookie);
+  }
   if (tokens.refreshToken) {
-    headers.append(
-      'set-cookie',
-      serializeBffSetCookie(config.refreshCookieName, tokens.refreshToken, {
+    for (const cookie of serializeBffSetCookieChunked(
+      config.refreshCookieName,
+      tokens.refreshToken,
+      {
         ...baseCookieOptions,
         maxAgeSeconds: Math.max(
           60,
           tokens.refreshExpiresInSeconds ?? config.defaultRefreshMaxAgeSeconds ?? 30 * 24 * 60 * 60,
         ),
-      }),
-    );
+      },
+    )) {
+      headers.append('set-cookie', cookie);
+    }
   }
 }
 

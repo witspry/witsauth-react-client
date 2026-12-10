@@ -10,6 +10,7 @@ import {
 import {
   applyRefreshedAuthCookies,
   isTerminalRefreshAuthError,
+  serializeBffDeleteCookie,
   serializeBffSetCookie,
   singleFlightRefreshOidcTokens,
 } from './refresh-grace.js';
@@ -391,21 +392,22 @@ export function createBffProxy(
           refreshCookieName: config.refreshCookieName,
           secure: secureCookie,
           defaultRefreshMaxAgeSeconds,
+          existingRequest: request,
         },
       );
     };
 
     const queueClearSessionCookies = (): void => {
       pendingSetCookies.push(
-        serializeBffSetCookie(config.accessCookieName, '', {
-          maxAgeSeconds: 0,
+        ...serializeBffDeleteCookie(config.accessCookieName, {
           secure: secureCookie,
+          existingRequest: request,
         }),
       );
       pendingSetCookies.push(
-        serializeBffSetCookie(config.refreshCookieName, '', {
-          maxAgeSeconds: 0,
+        ...serializeBffDeleteCookie(config.refreshCookieName, {
           secure: secureCookie,
+          existingRequest: request,
         }),
       );
     };

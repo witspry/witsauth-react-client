@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.6.0] - 2026-12-10
+
+### Added
+- **Transparent BFF Cookie Chunking for Post-Quantum (`ML-DSA-65`) JWTs (`@witsauth/react-client/next`):** Added automatic RFC 6265 cookie splitting and reassembly across `<name>.0`, `<name>.1`, … whenever encoded cookie values exceed `3,500` bytes (`DEFAULT_MAX_COOKIE_CHUNK_BYTES`), preventing silent browser drops of ~5.2 KB `ML-DSA-65` access and impersonation tokens while keeping shorter/opaque cookies unchunked.
+- **Chunked Cookie Utilities Exported from `@witsauth/react-client/next`:** Exported `DEFAULT_MAX_COOKIE_CHUNK_BYTES`, `splitBffCookieValue`, `readCookieFromStore`, `getExistingCookieChunkIndices`, `serializeBffSetCookieChunked`, and `serializeBffDeleteCookie` (including `CookieStoreReadable` support for Next.js App Router SSR `cookies()` stores).
+
+### Fixed
+- **Stale Chunk Cleanup & Proxy Forwarding:** Updated `createWitsAuthNextHandler`, `createWitsAuthNextProxy`, `createBffProxy`, and `applyRefreshedAuthCookies` to clear obsolete unchunked or trailing chunk cookies across transitions, forward chunked cookies cleanly in Next.js middleware/proxy headers, and expire all chunks on logout or terminal auth errors.
+- **Node 26 Vitest WebStorage Compatibility:** Conditionally passed `--no-experimental-webstorage` in `vitest.config.ts` so `pnpm test` and `prepublishOnly` run cleanly on Node 26+.
+
 ## [1.5.0] - 2026-12-06
 
 ### Added

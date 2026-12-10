@@ -21,7 +21,9 @@ import {
   buildRefreshOutageHtmlResponse,
   extractUpstreamErrorInfo,
   isTerminalRefreshAuthError,
+  serializeBffDeleteCookie,
   serializeBffSetCookie,
+  serializeBffSetCookieChunked,
   singleFlightRefreshOidcTokens,
 } from './refresh-grace.js';
 
@@ -275,33 +277,39 @@ export function createWitsAuthNextHandler(config: WitsAuthNextHandlerConfig): {
 
   const getFetch = () => config.fetchImpl ?? globalThis.fetch.bind(globalThis);
 
-  const deleteCookieString = (
+  const deleteCookieStrings = (
     name: string,
     secure: boolean,
-  ): string =>
-    serializeBffSetCookie(name, '', {
-      maxAgeSeconds: 0,
+    request?: CookieReadableRequest,
+  ): string[] =>
+    serializeBffDeleteCookie(name, {
       secure,
       ...(config.cookies.cookiePath !== undefined ? { path: config.cookies.cookiePath } : {}),
       ...(config.cookies.sameSite !== undefined ? { sameSite: config.cookies.sameSite } : {}),
+      ...(request !== undefined ? { existingRequest: request } : {}),
     });
 
   const clearSessionCookieHeaders = (
     secure: boolean,
-    opts?: { readonly includePkce?: boolean; readonly includeImpersonation?: boolean; readonly includeGuest?: boolean },
+    opts?: {
+      readonly includePkce?: boolean;
+      readonly includeImpersonation?: boolean;
+      readonly includeGuest?: boolean;
+    },
+    request?: CookieReadableRequest,
   ): string[] => {
     const out = [
-      deleteCookieString(config.cookies.accessCookieName, secure),
-      deleteCookieString(config.cookies.refreshCookieName, secure),
+      ...deleteCookieStrings(config.cookies.accessCookieName, secure, request),
+      ...deleteCookieStrings(config.cookies.refreshCookieName, secure, request),
     ];
     if (opts?.includePkce) {
-      out.push(deleteCookieString(config.cookies.pkceCookieName, secure));
+      out.push(...deleteCookieStrings(config.cookies.pkceCookieName, secure, request));
     }
     if (opts?.includeImpersonation && config.cookies.impersonationCookieName) {
-      out.push(deleteCookieString(config.cookies.impersonationCookieName, secure));
+      out.push(...deleteCookieStrings(config.cookies.impersonationCookieName, secure, request));
     }
     if (opts?.includeGuest && config.cookies.guestSessionCookieName) {
-      out.push(deleteCookieString(config.cookies.guestSessionCookieName, secure));
+      out.push(...deleteCookieStrings(config.cookies.guestSessionCookieName, secure, request));
     }
     return out;
   };
@@ -582,6 +590,7 @@ export function createWitsAuthNextHandler(config: WitsAuthNextHandlerConfig): {
       readonly refreshExpiresInSeconds?: number | undefined;
     },
     secure: boolean,
+    request?: CookieReadableRequest,
   ): string[] => {
     const out: string[] = [];
     applyRefreshedAuthCookies(
@@ -598,6 +607,7 @@ export function createWitsAuthNextHandler(config: WitsAuthNextHandlerConfig): {
         defaultRefreshMaxAgeSeconds,
         ...(config.cookies.cookiePath !== undefined ? { cookiePath: config.cookies.cookiePath } : {}),
         ...(config.cookies.sameSite !== undefined ? { sameSite: config.cookies.sameSite } : {}),
+        ...(request !== undefined ? { existingRequest: request } : {}),
       },
     );
     return out;
@@ -700,9 +710,11 @@ export function createWitsAuthNextHandler(config: WitsAuthNextHandlerConfig): {
     if (!code || !state || !pkce || !constantTimeEqualStrings(state, pkce.state)) {
       const errorUrl = new URL(callbackErrorRedirectPath, publicOrigin);
       errorUrl.searchParams.set('authError', 'invalid_oidc_state');
-      return redirectResponse(errorUrl.toString(), 302, [
-        deleteCookieString(config.cookies.pkceCookieName, secureCookie),
-      ]);
+      return redirectResponse(
+        errorUrl.toString(),
+        302,
+        deleteCookieStrings(config.cookies.pkceCookieName, secureCookie, request),
+      );
     }
 
     try {
@@ -747,7 +759,7 @@ export function createWitsAuthNextHandler(config: WitsAuthNextHandlerConfig): {
         return redirectResponse(
           forbiddenUrl.toString(),
           302,
-          clearSessionCookieHeaders(secureCookie, { includePkce: true }),
+          clearSessionCookieHeaders(secureCookie, { includePkce: true }, request),
         );
       }
 
@@ -755,11 +767,11 @@ export function createWitsAuthNextHandler(config: WitsAuthNextHandlerConfig): {
       config.decorateCallbackSuccessUrl?.(targetUrl, exchanged);
 
       const cookiesToSet: string[] = [
-        deleteCookieString(config.cookies.pkceCookieName, secureCookie),
+        ...deleteCookieStrings(config.cookies.pkceCookieName, secureCookie, request),
         ...(config.cookies.impersonationCookieName
-          ? [deleteCookieString(config.cookies.impersonationCookieName, secureCookie)]
+          ? deleteCookieStrings(config.cookies.impersonationCookieName, secureCookie, request)
           : []),
-        ...applyRotatedCookiesToArray(exchanged, secureCookie),
+        ...applyRotatedCookiesToArray(exchanged, secureCookie, request),
       ];
 
       return redirectResponse(targetUrl.toString(), 302, cookiesToSet);
@@ -770,9 +782,11 @@ export function createWitsAuthNextHandler(config: WitsAuthNextHandlerConfig): {
           : callbackErrorRedirectPath;
       const failUrl = new URL(failureBase, publicOrigin);
       failUrl.searchParams.set('authError', 'oidc_exchange_failed');
-      return redirectResponse(failUrl.toString(), 302, [
-        deleteCookieString(config.cookies.pkceCookieName, secureCookie),
-      ]);
+      return redirectResponse(
+        failUrl.toString(),
+        302,
+        deleteCookieStrings(config.cookies.pkceCookieName, secureCookie, request),
+      );
     }
   }
 
@@ -817,8 +831,8 @@ export function createWitsAuthNextHandler(config: WitsAuthNextHandlerConfig): {
             // Best-effort upstream revocation when active session is rejected.
           }
           const cookiesToClear = impToken && config.cookies.impersonationCookieName
-            ? [deleteCookieString(config.cookies.impersonationCookieName, secureCookie)]
-            : clearSessionCookieHeaders(secureCookie);
+            ? deleteCookieStrings(config.cookies.impersonationCookieName, secureCookie, request)
+            : clearSessionCookieHeaders(secureCookie, undefined, request);
           return jsonResponse(200, { data: unauthenticatedData }, undefined, cookiesToClear);
         }
         return jsonResponse(200, { data: me.data });
@@ -827,7 +841,7 @@ export function createWitsAuthNextHandler(config: WitsAuthNextHandlerConfig): {
         if (impToken) {
           const clearCookies =
             errInfo.statusCode === 401 && config.cookies.impersonationCookieName
-              ? [deleteCookieString(config.cookies.impersonationCookieName, secureCookie)]
+              ? deleteCookieStrings(config.cookies.impersonationCookieName, secureCookie, request)
               : [];
           return jsonResponse(200, { data: unauthenticatedData }, undefined, clearCookies);
         }
@@ -845,7 +859,7 @@ export function createWitsAuthNextHandler(config: WitsAuthNextHandlerConfig): {
           () => runRefreshTokens({ refreshToken, request }),
           { appScope: config.appScope },
         );
-        rotatedCookies = applyRotatedCookiesToArray(refreshed, secureCookie);
+        rotatedCookies = applyRotatedCookiesToArray(refreshed, secureCookie, request);
         const me = await runFetchSession({
           accessToken: refreshed.accessToken,
           isImpersonation: false,
@@ -865,7 +879,7 @@ export function createWitsAuthNextHandler(config: WitsAuthNextHandlerConfig): {
             200,
             { data: unauthenticatedData },
             undefined,
-            clearSessionCookieHeaders(secureCookie),
+            clearSessionCookieHeaders(secureCookie, undefined, request),
           );
         }
         return jsonResponse(
@@ -876,7 +890,7 @@ export function createWitsAuthNextHandler(config: WitsAuthNextHandlerConfig): {
         );
       } catch (refreshErr) {
         const setCookies = isTerminalRefreshAuthError(refreshErr)
-          ? clearSessionCookieHeaders(secureCookie)
+          ? clearSessionCookieHeaders(secureCookie, undefined, request)
           : rotatedCookies;
         return jsonResponse(200, { data: unauthenticatedData }, undefined, setCookies);
       }
@@ -934,7 +948,7 @@ export function createWitsAuthNextHandler(config: WitsAuthNextHandlerConfig): {
       return redirectResponse(
         loginUrl.toString(),
         302,
-        clearSessionCookieHeaders(secureCookie, { includePkce: true }),
+        clearSessionCookieHeaders(secureCookie, { includePkce: true }, request),
         { vary: FETCH_METADATA_VARY_HEADER },
       );
     };
@@ -951,7 +965,7 @@ export function createWitsAuthNextHandler(config: WitsAuthNextHandlerConfig): {
         () => runRefreshTokens({ refreshToken, request }),
         { appScope: config.appScope },
       );
-      rotatedCookies = applyRotatedCookiesToArray(refreshed, secureCookie);
+      rotatedCookies = applyRotatedCookiesToArray(refreshed, secureCookie, request);
       const validation = await validateEstablished({
         accessToken: refreshed.accessToken,
         request,
@@ -1043,7 +1057,7 @@ export function createWitsAuthNextHandler(config: WitsAuthNextHandlerConfig): {
         () => runRefreshTokens({ refreshToken, request }),
         { appScope: config.appScope },
       );
-      rotatedCookies = applyRotatedCookiesToArray(refreshed, secureCookie);
+      rotatedCookies = applyRotatedCookiesToArray(refreshed, secureCookie, request);
       const me = await runFetchSession({
         accessToken: refreshed.accessToken,
         isImpersonation: false,
@@ -1064,7 +1078,7 @@ export function createWitsAuthNextHandler(config: WitsAuthNextHandlerConfig): {
           me.errorCode ?? 'FORBIDDEN_STAFF_ROLE',
           me.errorMessage ?? 'Required session authorization could not be verified.',
           undefined,
-          clearSessionCookieHeaders(secureCookie),
+          clearSessionCookieHeaders(secureCookie, undefined, request),
         );
       }
       return jsonResponse(
@@ -1086,7 +1100,7 @@ export function createWitsAuthNextHandler(config: WitsAuthNextHandlerConfig): {
           'REFRESH_SESSION_EXPIRED',
           'Session expired. Please sign in again.',
           undefined,
-          clearSessionCookieHeaders(secureCookie),
+          clearSessionCookieHeaders(secureCookie, undefined, request),
         );
       }
       return jsonErrorResponse(
@@ -1127,7 +1141,7 @@ export function createWitsAuthNextHandler(config: WitsAuthNextHandlerConfig): {
           () => runRefreshTokens({ refreshToken: currentRefreshToken, request }),
           { appScope: config.appScope },
         );
-        rotatedCookies = applyRotatedCookiesToArray(refreshed, secureCookie);
+        rotatedCookies = applyRotatedCookiesToArray(refreshed, secureCookie, request);
         revokedTokensAccess = refreshed.accessToken;
         revokedTokensRefresh = refreshed.refreshToken ?? currentRefreshToken;
         const me = await runFetchSession({
@@ -1233,10 +1247,14 @@ export function createWitsAuthNextHandler(config: WitsAuthNextHandlerConfig): {
         },
       },
       undefined,
-      clearSessionCookieHeaders(secureCookie, {
-        includePkce: true,
-        includeImpersonation: true,
-      }),
+      clearSessionCookieHeaders(
+        secureCookie,
+        {
+          includePkce: true,
+          includeImpersonation: true,
+        },
+        request,
+      ),
     );
   }
 
@@ -1286,11 +1304,15 @@ export function createWitsAuthNextHandler(config: WitsAuthNextHandlerConfig): {
       200,
       { data: { loggedOut: true, upstreamRevoked, locallyRevoked } },
       { 'clear-site-data': clearSiteDataHeader },
-      clearSessionCookieHeaders(secureCookie, {
-        includePkce: true,
-        includeImpersonation: true,
-        includeGuest: true,
-      }),
+      clearSessionCookieHeaders(
+        secureCookie,
+        {
+          includePkce: true,
+          includeImpersonation: true,
+          includeGuest: true,
+        },
+        request,
+      ),
     );
   }
 
@@ -1360,7 +1382,7 @@ export function createWitsAuthNextHandler(config: WitsAuthNextHandlerConfig): {
         bffHandoffSignature,
         request,
       });
-      const impCookie = serializeBffSetCookie(
+      const impCookies = serializeBffSetCookieChunked(
         config.cookies.impersonationCookieName,
         consumed.accessToken,
         {
@@ -1368,6 +1390,7 @@ export function createWitsAuthNextHandler(config: WitsAuthNextHandlerConfig): {
           secure: secureCookie,
           ...(config.cookies.cookiePath !== undefined ? { path: config.cookies.cookiePath } : {}),
           ...(config.cookies.sameSite !== undefined ? { sameSite: config.cookies.sameSite } : {}),
+          existingRequest: request,
         },
       );
       return jsonResponse(
@@ -1382,7 +1405,7 @@ export function createWitsAuthNextHandler(config: WitsAuthNextHandlerConfig): {
           },
         },
         undefined,
-        [impCookie],
+        impCookies,
       );
     } catch (error) {
       const errInfo = extractUpstreamErrorInfo(error);
@@ -1444,7 +1467,7 @@ export function createWitsAuthNextHandler(config: WitsAuthNextHandlerConfig): {
       200,
       { data: { exitedImpersonation: true, upstreamExited } },
       undefined,
-      [deleteCookieString(config.cookies.impersonationCookieName, secureCookie)],
+      deleteCookieStrings(config.cookies.impersonationCookieName, secureCookie, request),
     );
   }
 

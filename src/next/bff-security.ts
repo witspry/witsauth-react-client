@@ -407,6 +407,14 @@ export async function signImpersonationHandoffConsume(
   return toBase64Url(new Uint8Array(sig));
 }
 
+export const DEFAULT_MAX_COOKIE_CHUNK_BYTES = 3500;
+const MAX_COOKIE_CHUNKS = 32;
+
+export interface CookieStoreReadable {
+  readonly get: (name: string) => { readonly value: string } | undefined;
+  readonly getAll?: (() => readonly { readonly name: string; readonly value: string }[]) | undefined;
+}
+
 export interface CookieReadableRequest {
   readonly url: string;
   readonly nextUrl?: {
@@ -418,22 +426,62 @@ export interface CookieReadableRequest {
   readonly headers: {
     readonly get: (name: string) => string | null;
   };
-  readonly cookies?: {
-    readonly get: (name: string) => { readonly value: string } | undefined;
-  } | undefined;
+  readonly cookies?: CookieStoreReadable | undefined;
 }
 
-export function readRequestCookie(
-  request: CookieReadableRequest,
-  cookieName: string,
-): string | undefined {
-  const direct = request.cookies?.get(cookieName)?.value;
-  if (direct !== undefined) {
-    return direct;
+export interface BffCookieEntry {
+  readonly name: string;
+  readonly value: string;
+}
+
+/**
+ * Splits a cookie value into RFC 6265-safe chunks (`<name>.0`, `<name>.1`, ...)
+ * when its URL-encoded length exceeds `maxChunkEncodedBytes` (default 3500 bytes),
+ * keeping values within the limit unchunked under `<name>`.
+ */
+export function splitBffCookieValue(
+  name: string,
+  value: string,
+  maxChunkEncodedBytes = DEFAULT_MAX_COOKIE_CHUNK_BYTES,
+): readonly BffCookieEntry[] {
+  const limit = Math.max(64, Math.floor(maxChunkEncodedBytes));
+  if (encodeURIComponent(value).length <= limit) {
+    return [{ name, value }];
   }
-  const cookieHeader = request.headers.get('cookie');
+
+  const codePoints = Array.from(value);
+  const chunks: string[] = [];
+  let current = '';
+  let currentEncodedLen = 0;
+
+  for (const cp of codePoints) {
+    const encodedCp = encodeURIComponent(cp);
+    if (encodedCp.length > limit) {
+      throw new Error(`Cookie value code point exceeds max chunk size (${String(limit)}).`);
+    }
+    if (currentEncodedLen + encodedCp.length > limit && current.length > 0) {
+      chunks.push(current);
+      current = cp;
+      currentEncodedLen = encodedCp.length;
+    } else {
+      current += cp;
+      currentEncodedLen += encodedCp.length;
+    }
+  }
+  if (current.length > 0) {
+    chunks.push(current);
+  }
+
+  return chunks.map((chunk, idx) => ({
+    name: `${name}.${String(idx)}`,
+    value: chunk,
+  }));
+}
+
+function parseCookieHeaderToMap(cookieHeader: string | null): Map<string, string> {
+  const map = new Map<string, string>();
   if (!cookieHeader) {
-    return undefined;
+    return map;
   }
   for (const part of cookieHeader.split(';')) {
     const trimmed = part.trim();
@@ -445,17 +493,130 @@ export function readRequestCookie(
       continue;
     }
     const name = trimmed.slice(0, eqIdx).trim();
-    if (name !== cookieName) {
+    if (!name || map.has(name)) {
       continue;
     }
     const rawVal = trimmed.slice(eqIdx + 1).trim();
     try {
-      return decodeURIComponent(rawVal);
+      map.set(name, decodeURIComponent(rawVal));
     } catch {
-      return rawVal;
+      map.set(name, rawVal);
     }
   }
-  return undefined;
+  return map;
+}
+
+/**
+ * Reads an unchunked cookie or reassembles a chunked cookie (`<name>.0`, `<name>.1`, ...)
+ * from a Next.js-style cookie store.
+ */
+export function readCookieFromStore(
+  store: CookieStoreReadable | undefined,
+  cookieName: string,
+): string | undefined {
+  if (!store) {
+    return undefined;
+  }
+  const direct = store.get(cookieName)?.value;
+  if (direct !== undefined && direct.length > 0) {
+    return direct;
+  }
+  const chunks: string[] = [];
+  for (let idx = 0; idx < MAX_COOKIE_CHUNKS; idx += 1) {
+    const chunk = store.get(`${cookieName}.${String(idx)}`)?.value;
+    if (chunk === undefined) {
+      break;
+    }
+    chunks.push(chunk);
+  }
+  if (chunks.length > 0) {
+    return chunks.join('');
+  }
+  return direct;
+}
+
+export function getExistingCookieChunkIndices(
+  request: CookieReadableRequest | undefined,
+  cookieName: string,
+): number[] {
+  if (!request) {
+    return [];
+  }
+  const indices = new Set<number>();
+  const prefix = `${cookieName}.`;
+
+  const addIfChunkName = (name: string): void => {
+    if (!name.startsWith(prefix)) {
+      return;
+    }
+    const suffix = name.slice(prefix.length);
+    if (!/^(?:0|[1-9]\d*)$/.test(suffix)) {
+      return;
+    }
+    const idx = Number(suffix);
+    if (Number.isInteger(idx) && idx >= 0 && idx < MAX_COOKIE_CHUNKS) {
+      indices.add(idx);
+    }
+  };
+
+  if (request.cookies) {
+    if (typeof request.cookies.getAll === 'function') {
+      for (const entry of request.cookies.getAll()) {
+        addIfChunkName(entry.name);
+      }
+    } else {
+      for (let idx = 0; idx < MAX_COOKIE_CHUNKS; idx += 1) {
+        if (request.cookies.get(`${prefix}${String(idx)}`) === undefined) {
+          break;
+        }
+        indices.add(idx);
+      }
+    }
+  }
+
+  const cookieHeader = request.headers.get('cookie');
+  if (cookieHeader) {
+    for (const part of cookieHeader.split(';')) {
+      const trimmed = part.trim();
+      if (!trimmed) {
+        continue;
+      }
+      const eqIdx = trimmed.indexOf('=');
+      if (eqIdx <= 0) {
+        continue;
+      }
+      addIfChunkName(trimmed.slice(0, eqIdx).trim());
+    }
+  }
+
+  return Array.from(indices).sort((a, b) => a - b);
+}
+
+export function readRequestCookie(
+  request: CookieReadableRequest,
+  cookieName: string,
+): string | undefined {
+  const fromStore = readCookieFromStore(request.cookies, cookieName);
+  if (fromStore !== undefined && fromStore.length > 0) {
+    return fromStore;
+  }
+  const cookieMap = parseCookieHeaderToMap(request.headers.get('cookie'));
+  const directHeader = cookieMap.get(cookieName);
+  if (directHeader !== undefined && directHeader.length > 0) {
+    return directHeader;
+  }
+  const headerChunks: string[] = [];
+  for (let idx = 0; idx < MAX_COOKIE_CHUNKS; idx += 1) {
+    const chunk = cookieMap.get(`${cookieName}.${String(idx)}`);
+    if (chunk === undefined) {
+      break;
+    }
+    headerChunks.push(chunk);
+  }
+  if (headerChunks.length > 0) {
+    return headerChunks.join('');
+  }
+  return fromStore ?? directHeader;
 }
 
 export function getRequestUrlParts(request: CookieReadableRequest): {

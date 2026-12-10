@@ -2,13 +2,14 @@ import {
   getRequestUrlParts,
   readRequestCookie,
   sanitizeRelativeReturnTo,
+  splitBffCookieValue,
   type BffAppScope,
   type CookieReadableRequest,
 } from './bff-security.js';
 import {
   applyRefreshedAuthCookies,
   isTerminalRefreshAuthError,
-  serializeBffSetCookie,
+  serializeBffDeleteCookie,
   singleFlightRefreshOidcTokens,
 } from './refresh-grace.js';
 import type { ValidateEstablishedSessionResult } from './create-next-auth-handler.js';
@@ -59,6 +60,22 @@ export interface WitsAuthNextProxyConfig<
 const STATIC_PUBLIC_ASSET_RE =
   /\.(?:ico|svg|png|jpg|jpeg|gif|webp|avif|txt|xml|webmanifest|woff2?)$/i;
 
+function isMatchingCookieOrChunk(trimmedPart: string, name: string): boolean {
+  const eqIdx = trimmedPart.indexOf('=');
+  if (eqIdx <= 0) {
+    return false;
+  }
+  const partName = trimmedPart.slice(0, eqIdx).trim();
+  if (partName === name) {
+    return true;
+  }
+  if (!partName.startsWith(`${name}.`)) {
+    return false;
+  }
+  const suffix = partName.slice(name.length + 1);
+  return /^(?:0|[1-9]\d*)$/.test(suffix);
+}
+
 function injectCookieHeader(
   existingCookieHeader: string | null,
   name: string,
@@ -67,8 +84,10 @@ function injectCookieHeader(
   const filtered = (existingCookieHeader ?? '')
     .split(';')
     .map((part) => part.trim())
-    .filter((part) => part.length > 0 && !part.startsWith(`${name}=`));
-  filtered.push(`${name}=${encodeURIComponent(value)}`);
+    .filter((part) => part.length > 0 && !isMatchingCookieOrChunk(part, name));
+  for (const entry of splitBffCookieValue(name, value)) {
+    filtered.push(`${entry.name}=${encodeURIComponent(entry.value)}`);
+  }
   return filtered.join('; ');
 }
 
@@ -147,16 +166,17 @@ export function createWitsAuthNextProxy<TResponse extends { readonly headers: He
 
       const appendClearedCookies = (headers: Headers): void => {
         const cookieOpts = {
-          maxAgeSeconds: 0,
           secure: secureCookie,
           ...(config.cookiePath !== undefined ? { path: config.cookiePath } : {}),
           ...(config.sameSite !== undefined ? { sameSite: config.sameSite } : {}),
+          existingRequest: request,
         };
-        headers.append('set-cookie', serializeBffSetCookie(config.accessCookieName, '', cookieOpts));
-        headers.append(
-          'set-cookie',
-          serializeBffSetCookie(config.refreshCookieName, '', cookieOpts),
-        );
+        for (const cookie of serializeBffDeleteCookie(config.accessCookieName, cookieOpts)) {
+          headers.append('set-cookie', cookie);
+        }
+        for (const cookie of serializeBffDeleteCookie(config.refreshCookieName, cookieOpts)) {
+          headers.append('set-cookie', cookie);
+        }
       };
 
       const forwardNextWithRotatedCookies = (tokens: NextProxyRefreshedTokens): TResponse => {
@@ -192,6 +212,7 @@ export function createWitsAuthNextProxy<TResponse extends { readonly headers: He
           defaultRefreshMaxAgeSeconds,
           ...(config.cookiePath !== undefined ? { cookiePath: config.cookiePath } : {}),
           ...(config.sameSite !== undefined ? { sameSite: config.sameSite } : {}),
+          existingRequest: request,
         });
         return response;
       };

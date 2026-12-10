@@ -8,8 +8,13 @@ import {
   createWitsAuthBffApiProxy,
   createWitsAuthNextHandler,
   createWitsAuthNextProxy,
+  readCookieFromStore,
+  readRequestCookie,
+  serializeBffDeleteCookie,
+  serializeBffSetCookieChunked,
   signGuestSessionId,
   signPkceCookiePayload,
+  splitBffCookieValue,
   verifySignedGuestSessionId,
   verifySignedPkceCookiePayload,
 } from './index.js';
@@ -1036,5 +1041,350 @@ describe('@witsauth/react-client/next BFF kernel, handlers & proxies', () => {
     );
     expect(clearStaleRefreshOnlyRes.status).toBe(503);
     expectRotatedCookies(clearStaleRefreshOnlyRes, 5);
+  });
+
+  it('splits oversized >4KB ML-DSA-65 cookies into <4KB chunks, clears stale chunks, and reassembles across header and store', () => {
+    // Realistic ~5.4 KB ML-DSA-65 JWT (header.payload.signature)
+    const headerSeg = 'eyJhbGciOiJNTC1EU0EtNjUiLCJ0eXAiOiJhdCtqd3QiLCJraWQiOiJraWRfcHFjXzEifQ';
+    const payloadSeg = 'eyJzdWIiOiJ1c3JfcHFjXzEiLCJzY29wZSI6Im9wZW5pZCBwcm9maWxlIHJvbGU6c3VwZXJfYWRtaW4ifQ';
+    const sigSeg = 'S'.repeat(5100);
+    const largeJwt = `${headerSeg}.${payloadSeg}.${sigSeg}`;
+    expect(largeJwt.length).toBeGreaterThan(5200);
+
+    // 1. Short values stay unchunked and expire stale chunks when transitioning chunked -> unchunked
+    const shortEntries = splitBffCookieValue('adm_acc', 'short_token');
+    expect(shortEntries).toEqual([{ name: 'adm_acc', value: 'short_token' }]);
+
+    const staleReq = makeRequest(PUBLIC_ORIGIN, {
+      cookies: { 'adm_acc.0': 'old0', 'adm_acc.1': 'old1' },
+    });
+    const transitionHeaders = serializeBffSetCookieChunked('adm_acc', 'short_token', {
+      maxAgeSeconds: 900,
+      secure: true,
+      existingRequest: staleReq,
+    });
+    expect(transitionHeaders.some((h) => h.startsWith('adm_acc=short_token;'))).toBe(true);
+    expect(transitionHeaders.some((h) => h.startsWith('adm_acc.0=;') && h.includes('Max-Age=0'))).toBe(
+      true,
+    );
+    expect(transitionHeaders.some((h) => h.startsWith('adm_acc.1=;') && h.includes('Max-Age=0'))).toBe(
+      true,
+    );
+
+    // 2. Large ML-DSA-65 token splits cleanly, keeps every Set-Cookie < 4096 bytes, and expires unchunked cookie
+    const chunkedHeaders = serializeBffSetCookieChunked('adm_acc', largeJwt, {
+      maxAgeSeconds: 900,
+      secure: true,
+    });
+    expect(chunkedHeaders.some((h) => h.startsWith('adm_acc=;') && h.includes('Max-Age=0'))).toBe(
+      true,
+    );
+    expect(chunkedHeaders.some((h) => h.startsWith('adm_acc.0='))).toBe(true);
+    expect(chunkedHeaders.some((h) => h.startsWith('adm_acc.1='))).toBe(true);
+    for (const h of chunkedHeaders) {
+      expect(h.length).toBeLessThan(4096);
+    }
+
+    // Parse emitted chunk cookies and reassemble via Cookie header AND NextRequest-like store
+    const jar: Record<string, string> = {};
+    for (const h of chunkedHeaders) {
+      const nv = h.split(';')[0] ?? '';
+      const eq = nv.indexOf('=');
+      const cname = nv.slice(0, eq);
+      const cval = decodeURIComponent(nv.slice(eq + 1));
+      if (h.includes('Max-Age=0')) {
+        delete jar[cname];
+      } else {
+        jar[cname] = cval;
+      }
+    }
+    expect(readRequestCookie(makeRequest(PUBLIC_ORIGIN, { cookies: jar }), 'adm_acc')).toBe(
+      largeJwt,
+    );
+
+    const nextStyleStore = {
+      get: (n: string) => (jar[n] !== undefined ? { value: jar[n] } : undefined),
+      getAll: () => Object.entries(jar).map(([name, value]) => ({ name, value })),
+    };
+    expect(readCookieFromStore(nextStyleStore, 'adm_acc')).toBe(largeJwt);
+    expect(
+      readRequestCookie(
+        { url: PUBLIC_ORIGIN, headers: new Headers(), cookies: nextStyleStore },
+        'adm_acc',
+      ),
+    ).toBe(largeJwt);
+
+    // 3. UTF-8 surrogate pair & percent-encoded boundary safety
+    const utf8Value = '😀🚀€'.repeat(600);
+    const utf8Entries = splitBffCookieValue('utf8_ck', utf8Value, 100);
+    for (const entry of utf8Entries) {
+      expect(encodeURIComponent(entry.value).length).toBeLessThanOrEqual(100);
+      expect(decodeURIComponent(encodeURIComponent(entry.value))).toBe(entry.value);
+    }
+    expect(utf8Entries.map((e) => e.value).join('')).toBe(utf8Value);
+
+    // 4. Shrinking from 3 chunks -> 2 chunks expires .2, and serializeBffDeleteCookie expires all
+    const threeChunkReq = makeRequest(PUBLIC_ORIGIN, {
+      cookies: { 'shrink.0': 'a', 'shrink.1': 'b', 'shrink.2': 'c' },
+    });
+    const shrinkHeaders = serializeBffSetCookieChunked('shrink', 'x'.repeat(150), {
+      maxAgeSeconds: 300,
+      secure: true,
+      maxChunkBytes: 100,
+      existingRequest: threeChunkReq,
+    });
+    expect(shrinkHeaders.some((h) => h.startsWith('shrink.2=;') && h.includes('Max-Age=0'))).toBe(
+      true,
+    );
+    const deleteHeaders = serializeBffDeleteCookie('shrink', {
+      secure: true,
+      existingRequest: threeChunkReq,
+    });
+    for (const cname of ['shrink', 'shrink.0', 'shrink.1', 'shrink.2']) {
+      expect(deleteHeaders.some((h) => h.startsWith(`${cname}=;`) && h.includes('Max-Age=0'))).toBe(
+        true,
+      );
+    }
+  });
+
+  it('handles ~5.4 KB ML-DSA-65 access & impersonation tokens end-to-end across NextHandler, NextProxy & BffProxy', async () => {
+    const mlDsaAccess = `eyJhbGciOiJNTC1EU0EtNjUiLCJ0eXAiOiJhdCtqd3QifQ.${'A'.repeat(300)}.${'B'.repeat(5000)}`;
+    const mlDsaRotatedAccess = `eyJhbGciOiJNTC1EU0EtNjUiLCJ0eXAiOiJhdCtqd3QifQ.${'C'.repeat(300)}.${'D'.repeat(5000)}`;
+    const mlDsaImpersonation = `eyJhbGciOiJNTC1EU0EtNjUiLCJ0eXAiOiJhdCtqd3QifQ.${'I'.repeat(300)}.${'J'.repeat(5000)}`;
+    const extractJar = (setCookies: readonly string[]): Record<string, string> => {
+      const jar: Record<string, string> = {};
+      for (const line of setCookies) {
+        expect(line.length).toBeLessThan(4096);
+        const nv = line.split(';')[0] ?? '';
+        const eq = nv.indexOf('=');
+        const k = nv.slice(0, eq);
+        const v = decodeURIComponent(nv.slice(eq + 1));
+        if (line.includes('Max-Age=0')) {
+          delete jar[k];
+        } else {
+          jar[k] = v;
+        }
+      }
+      return jar;
+    };
+
+    const refreshHandlerSpy = vi.fn(async () => ({
+      accessToken: mlDsaRotatedAccess,
+      refreshToken: 'opaque_ref_2',
+      expiresInSeconds: 900,
+    }));
+
+    const handler = createWitsAuthNextHandler({
+      appScope: 'admin',
+      cookies: {
+        accessCookieName: 'adm_acc',
+        refreshCookieName: 'adm_ref',
+        pkceCookieName: 'adm_pkce',
+        impersonationCookieName: 'sf_imp',
+      },
+      getPublicOrigin: () => PUBLIC_ORIGIN,
+      getCookieSecret: () => SECRET,
+      getClientId: () => 'satvikease-admin',
+      getAuthorizeUrl: () => 'https://auth.example/oauth/authorize',
+      isSecureCookie: () => true,
+      enableImpersonation: true,
+      exchangeCode: async () => ({
+        accessToken: mlDsaAccess,
+        refreshToken: 'opaque_ref_1',
+        expiresInSeconds: 900,
+      }),
+      validateEstablishedSession: async () => ({ ok: true }),
+      fetchSession: async ({ accessToken, isImpersonation }) => ({
+        ok: true,
+        data: { isAuthenticated: true, isImpersonation, seenTokenLen: accessToken.length },
+      }),
+      refreshTokens: refreshHandlerSpy,
+      consumeImpersonationHandoff: async () => ({
+        accessToken: mlDsaImpersonation,
+        expiresInSeconds: 600,
+        sessionId: 'imp_1',
+        targetUserId: 'cust_1',
+        ticketRef: 'TKT-1',
+        expiresAtEpochSec: 9_999_999_999,
+      }),
+    });
+
+    // 1. Login -> Callback chunks ML-DSA-65 access token under < 4096 bytes
+    const loginRes = await handler.GET(makeRequest(`${PUBLIC_ORIGIN}/api/auth/login`), {
+      params: Promise.resolve({ action: ['login'] }),
+    });
+    const pkceJar = extractJar(loginRes.headers.getSetCookie());
+    const authUrl = new URL(loginRes.headers.get('location')!);
+    const state = authUrl.searchParams.get('state')!;
+    const cbRes = await handler.GET(
+      makeRequest(`${PUBLIC_ORIGIN}/api/auth/callback?code=c_pqc&state=${state}`, {
+        cookies: { adm_pkce: pkceJar['adm_pkce']! },
+      }),
+      { params: Promise.resolve({ action: ['callback'] }) },
+    );
+    expect(cbRes.status).toBe(302);
+    const sessionJar = extractJar(cbRes.headers.getSetCookie());
+    expect(sessionJar['adm_acc']).toBeUndefined();
+    expect(sessionJar['adm_acc.0']).toBeDefined();
+    expect(sessionJar['adm_acc.1']).toBeDefined();
+    expect(sessionJar['adm_ref']).toBe('opaque_ref_1');
+
+    // 2. Session endpoint reassembles chunked access cookie without refreshing
+    const sessRes = await handler.GET(
+      makeRequest(`${PUBLIC_ORIGIN}/api/auth/session`, { cookies: sessionJar }),
+      { params: Promise.resolve({ action: ['session'] }) },
+    );
+    expect(sessRes.status).toBe(200);
+    expect((await sessRes.json()).data).toEqual({
+      isAuthenticated: true,
+      isImpersonation: false,
+      seenTokenLen: mlDsaAccess.length,
+    });
+    expect(refreshHandlerSpy).not.toHaveBeenCalled();
+
+    // 3. Impersonation consume chunks ~5.4 KB impersonation cookie, and logout clears all chunks
+    const impRes = await handler.POST(
+      makeRequest(`${PUBLIC_ORIGIN}/api/auth/impersonate/consume`, {
+        method: 'POST',
+        headers: { origin: PUBLIC_ORIGIN, 'content-type': 'application/json' },
+        body: JSON.stringify({ code: 'handoff_code_at_least_20_chars' }),
+      }),
+      { params: Promise.resolve({ action: ['impersonate', 'consume'] }) },
+    );
+    expect(impRes.status).toBe(200);
+    const impJar = extractJar(impRes.headers.getSetCookie());
+    expect(impJar['sf_imp.0']).toBeDefined();
+    expect(impJar['sf_imp.1']).toBeDefined();
+
+    const logoutRes = await handler.POST(
+      makeRequest(`${PUBLIC_ORIGIN}/api/auth/logout`, {
+        method: 'POST',
+        headers: { origin: PUBLIC_ORIGIN },
+        cookies: { ...sessionJar, ...impJar },
+      }),
+      { params: Promise.resolve({ action: ['logout'] }) },
+    );
+    const logoutSetCookies = logoutRes.headers.getSetCookie();
+    for (const expectedCleared of ['adm_acc', 'adm_acc.0', 'adm_acc.1', 'adm_ref', 'sf_imp', 'sf_imp.0', 'sf_imp.1']) {
+      expect(
+        logoutSetCookies.some((c) => c.startsWith(`${expectedCleared}=;`) && c.includes('Max-Age=0')),
+      ).toBe(true);
+    }
+
+    // 4. NextProxy: reads chunked access cookie without refreshing, and on refresh forwards chunked cookies
+    const proxyRefreshSpy = vi.fn(async () => ({
+      accessToken: mlDsaRotatedAccess,
+      refreshToken: 'opaque_ref_3',
+      expiresInSeconds: 900,
+    }));
+    let capturedProxyHeaders: Headers | undefined;
+    const nextProxy = createWitsAuthNextProxy<Response>({
+      appScope: 'admin',
+      loginPath: '/login',
+      defaultReturnTo: '/dashboard',
+      accessCookieName: 'adm_acc',
+      refreshCookieName: 'adm_ref',
+      isSecureCookie: () => true,
+      refreshTokens: proxyRefreshSpy,
+      next: (forwarded) => {
+        capturedProxyHeaders = forwarded;
+        return new Response(null, { status: 200 });
+      },
+      redirect: (url, status) => new Response(null, { status, headers: { location: url.toString() } }),
+    });
+
+    const passRes = await nextProxy(makeRequest(`${PUBLIC_ORIGIN}/dashboard`, { cookies: sessionJar }));
+    expect(passRes.status).toBe(200);
+    expect(proxyRefreshSpy).not.toHaveBeenCalled();
+
+    const rotatedProxyRes = await nextProxy(
+      makeRequest(`${PUBLIC_ORIGIN}/dashboard`, {
+        headers: {
+          'sec-fetch-site': 'same-origin',
+          'sec-fetch-mode': 'navigate',
+          'sec-fetch-dest': 'document',
+        },
+        cookies: { adm_ref: 'opaque_ref_2' },
+      }),
+    );
+    expect(rotatedProxyRes.status).toBe(200);
+    expect(proxyRefreshSpy).toHaveBeenCalledTimes(1);
+    const forwardedCookieHdr = capturedProxyHeaders?.get('cookie') ?? '';
+    expect(
+      readRequestCookie(makeRequest(`${PUBLIC_ORIGIN}/dashboard`, { headers: { cookie: forwardedCookieHdr } }), 'adm_acc'),
+    ).toBe(mlDsaRotatedAccess);
+    const proxySetJar = extractJar(rotatedProxyRes.headers.getSetCookie());
+    expect(proxySetJar['adm_acc.0']).toBeDefined();
+    expect(proxySetJar['adm_acc.1']).toBeDefined();
+
+    // 5. BffProxy: forwards full ~5.4 KB Bearer token from chunked cookie, refreshes into chunks, clears chunks on 401
+    let upstreamAuthSeen: string | null = null;
+    let bffRefreshCalls = 0;
+    let forceUpstream401 = false;
+    const bffFetch: typeof globalThis.fetch = async (_input, init) => {
+      const h = new Headers(init?.headers);
+      upstreamAuthSeen = h.get('authorization');
+      if (forceUpstream401 || upstreamAuthSeen === 'Bearer expired_trigger') {
+        return new Response(JSON.stringify({ error: { code: 'EXPIRED' } }), { status: 401 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+    const bffProxy = createBffProxy({
+      appLabel: 'Admin',
+      getApiOrigin: () => 'https://api.example',
+      getPublicOrigin: () => PUBLIC_ORIGIN,
+      isSecureCookie: () => true,
+      accessCookieName: 'adm_acc',
+      refreshCookieName: 'adm_ref',
+      allowedFirstSegments: new Set(['admin']),
+      refreshSession: async () => {
+        bffRefreshCalls += 1;
+        if (bffRefreshCalls === 2) {
+          throw Object.assign(new Error('Invalid refresh'), { statusCode: 401 });
+        }
+        return {
+          accessToken: mlDsaRotatedAccess,
+          refreshToken: 'opaque_ref_4',
+          expiresInSeconds: 900,
+        };
+      },
+      fetchImpl: bffFetch,
+    });
+
+    const bffOk = await bffProxy(
+      makeRequest(`${PUBLIC_ORIGIN}/api/v1/admin/overview`, { cookies: sessionJar }),
+      { params: Promise.resolve({ path: ['admin', 'overview'] }) },
+    );
+    expect(bffOk.status).toBe(200);
+    expect(upstreamAuthSeen).toBe(`Bearer ${mlDsaAccess}`);
+    expect(bffRefreshCalls).toBe(0);
+
+    const bffRefreshed = await bffProxy(
+      makeRequest(`${PUBLIC_ORIGIN}/api/v1/admin/overview`, {
+        cookies: { adm_acc: 'expired_trigger', adm_ref: 'opaque_ref_3' },
+      }),
+      { params: Promise.resolve({ path: ['admin', 'overview'] }) },
+    );
+    expect(bffRefreshed.status).toBe(200);
+    expect(upstreamAuthSeen).toBe(`Bearer ${mlDsaRotatedAccess}`);
+    const bffJar = extractJar(bffRefreshed.headers.getSetCookie());
+    expect(bffJar['adm_acc.0']).toBeDefined();
+    expect(bffJar['adm_acc.1']).toBeDefined();
+
+    forceUpstream401 = true;
+    const bffCleared = await bffProxy(
+      makeRequest(`${PUBLIC_ORIGIN}/api/v1/admin/overview`, {
+        cookies: { ...sessionJar, adm_ref: 'bad_refresh' },
+      }),
+      { params: Promise.resolve({ path: ['admin', 'overview'] }) },
+    );
+    expect(bffCleared.status).toBe(401);
+    const clearedBffCookies = bffCleared.headers.getSetCookie();
+    expect(clearedBffCookies.some((c) => c.startsWith('adm_acc.0=;') && c.includes('Max-Age=0'))).toBe(
+      true,
+    );
+    expect(clearedBffCookies.some((c) => c.startsWith('adm_acc.1=;') && c.includes('Max-Age=0'))).toBe(
+      true,
+    );
   });
 });
