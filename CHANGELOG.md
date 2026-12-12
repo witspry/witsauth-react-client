@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.7.0] - 2026-12-12
+
+### Added
+- **BFF RP-Initiated Front-Channel Logout (`@witsauth/react-client/next` & `AuthProvider`):** Added optional `getLogoutEndpoint` and `postLogoutRedirectPath` configuration on `createWitsAuthNextHandler` so `POST /api/auth/logout` returns a validated `logoutRedirectUrl` (`client_id` + `post_logout_redirect_uri`) after revoking tokens and expiring BFF cookies, and updated `BffAuthProvider.logout(options?)` to return `logoutRedirectUrl` on `LogoutResult` and automatically redirect unless `{ skipRedirect: true }` is passed.
+- **`LogoutOptions` (`skipRedirect`) Across SPA & BFF Modes:** Added `LogoutOptions` to `useAuth().logout(options?)` and exposed `logoutRedirectUrl?: string` on `LogoutResult` for callers that need custom post-logout error handling before browser navigation.
+- **Safe OIDC `prompt` Forwarding in BFF `GET /api/auth/login`:** Added OIDC Core §3.1.2.1 validation and forwarding of incoming `prompt` query parameters (`none`, `login`, `consent`, `select_account`; rejecting invalid combinations like `none login`) controllable via `allowPromptParam`, while preserving `authorizeStaticParams` precedence so server-enforced policies (e.g. `prompt: 'login'`) cannot be downgraded by query params.
+
 ## [1.6.0] - 2026-12-10
 
 ### Added

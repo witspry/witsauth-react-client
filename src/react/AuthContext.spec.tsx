@@ -415,4 +415,114 @@ describe('AuthProvider, useAuth, AuthCallback & WitsAuthTestProvider', () => {
       });
     }
   });
+
+  it('redirects to server-provided logoutRedirectUrl in BFF mode, respects skipRedirect, and rejects unsafe schemes', async () => {
+    const assignMock = vi.fn();
+    const originalLocation = window.location;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: {
+        ...originalLocation,
+        origin: 'https://admin.example.com',
+        href: 'https://admin.example.com/dashboard',
+        pathname: '/dashboard',
+        search: '',
+        assign: assignMock,
+      },
+    });
+
+    const results: Array<{ readonly logoutRedirectUrl?: string | undefined }> = [];
+    const BffLogoutProbe = ({ skipRedirect }: { readonly skipRedirect?: boolean }) => {
+      const { logout } = useAuth();
+      return (
+        <button
+          onClick={() => {
+            void logout(skipRedirect ? { skipRedirect: true } : undefined).then((res) => {
+              results.push(res);
+            });
+          }}
+        >
+          TriggerLogout
+        </button>
+      );
+    };
+
+    try {
+      const validLogoutUrl =
+        'https://idp.example.com/auth/logout?client_id=admin-app&post_logout_redirect_uri=https%3A%2F%2Fadmin.example.com%2Flogin';
+      const fetchMock = vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            data: {
+              loggedOut: true,
+              upstreamRevoked: true,
+              locallyRevoked: true,
+              logoutRedirectUrl: validLogoutUrl,
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      );
+
+      // 1. Default BFF logout redirects automatically to valid logoutRedirectUrl
+      render(
+        <AuthProvider config={{ mode: 'bff', skipInitialFetch: true, fetchImpl: fetchMock }}>
+          <BffLogoutProbe />
+        </AuthProvider>,
+      );
+      fireEvent.click(screen.getByText('TriggerLogout'));
+      await waitFor(() => {
+        expect(assignMock).toHaveBeenCalledWith(validLogoutUrl);
+      });
+      expect(results[0]?.logoutRedirectUrl).toBe(validLogoutUrl);
+
+      // 2. skipRedirect returns logoutRedirectUrl without navigating
+      cleanup();
+      assignMock.mockClear();
+      render(
+        <AuthProvider config={{ mode: 'bff', skipInitialFetch: true, fetchImpl: fetchMock }}>
+          <BffLogoutProbe skipRedirect />
+        </AuthProvider>,
+      );
+      fireEvent.click(screen.getByText('TriggerLogout'));
+      await waitFor(() => {
+        expect(results).toHaveLength(2);
+      });
+      expect(assignMock).not.toHaveBeenCalled();
+      expect(results[1]?.logoutRedirectUrl).toBe(validLogoutUrl);
+
+      // 3. Unsafe javascript: scheme from server is rejected and not navigated to
+      cleanup();
+      assignMock.mockClear();
+      const unsafeFetchMock = vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            data: {
+              loggedOut: true,
+              upstreamRevoked: true,
+              locallyRevoked: true,
+              logoutRedirectUrl: 'javascript:alert(1)',
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      );
+      render(
+        <AuthProvider config={{ mode: 'bff', skipInitialFetch: true, fetchImpl: unsafeFetchMock }}>
+          <BffLogoutProbe />
+        </AuthProvider>,
+      );
+      fireEvent.click(screen.getByText('TriggerLogout'));
+      await waitFor(() => {
+        expect(results).toHaveLength(3);
+      });
+      expect(assignMock).not.toHaveBeenCalled();
+      expect(results[2]?.logoutRedirectUrl).toBeUndefined();
+    } finally {
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
+  });
 });

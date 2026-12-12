@@ -108,10 +108,12 @@ export interface WitsAuthNextHandlerConfig {
   readonly getClientSecret?: (() => string | undefined) | undefined;
   readonly getTokenEndpoint?: (() => string) | undefined;
   readonly getRevokeEndpoint?: (() => string) | undefined;
+  readonly getLogoutEndpoint?: (() => string | undefined) | undefined;
   readonly getUserInfoEndpoint?: (() => string) | undefined;
   readonly fetchImpl?: typeof globalThis.fetch | undefined;
   readonly callbackPath?: string | undefined;
   readonly loginPagePath?: string | undefined;
+  readonly postLogoutRedirectPath?: string | undefined;
   readonly defaultReturnTo?: string | undefined;
   readonly callbackErrorRedirectPath?: string | undefined;
   readonly callbackErrorOnExchangeFailure?: 'errorRedirectPath' | 'returnTo' | undefined;
@@ -120,6 +122,7 @@ export interface WitsAuthNextHandlerConfig {
   readonly defaultRefreshMaxAgeSeconds?: number | undefined;
   readonly authorizeStaticParams?: Readonly<Record<string, string>> | undefined;
   readonly allowLoginHint?: boolean | undefined;
+  readonly allowPromptParam?: boolean | undefined;
   readonly clearSiteDataHeader?: string | undefined;
   readonly enableRefreshSessionGet?: boolean | undefined;
   readonly enableClearSessionGet?: boolean | undefined;
@@ -176,6 +179,61 @@ const DEFAULT_CLEAR_SESSION_ERRORS = new Set([
   'invalid_oidc_state',
   'oidc_exchange_failed',
 ]);
+
+const ALLOWED_OIDC_PROMPT_TOKENS = new Set(['none', 'login', 'consent', 'select_account']);
+
+function sanitizeOidcPromptParam(raw: string | null | undefined): string | undefined {
+  if (!raw || typeof raw !== 'string') {
+    return undefined;
+  }
+  const tokens = raw.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) {
+    return undefined;
+  }
+  const uniqueTokens: string[] = [];
+  for (const token of tokens) {
+    if (!ALLOWED_OIDC_PROMPT_TOKENS.has(token)) {
+      return undefined;
+    }
+    if (!uniqueTokens.includes(token)) {
+      uniqueTokens.push(token);
+    }
+  }
+  // OIDC Core §3.1.2.1: prompt=none MUST NOT be combined with other values.
+  if (uniqueTokens.includes('none') && uniqueTokens.length > 1) {
+    return undefined;
+  }
+  return uniqueTokens.join(' ');
+}
+
+function buildSafeEndSessionRedirectUrl(input: {
+  readonly rawLogoutEndpoint: string | undefined;
+  readonly clientId: string;
+  readonly postLogoutRedirectPath: string;
+  readonly publicOrigin: string;
+}): string | undefined {
+  const trimmed = input.rawLogoutEndpoint?.trim();
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    return undefined;
+  }
+  try {
+    const endSessionUrl = new URL(trimmed);
+    if (endSessionUrl.protocol !== 'http:' && endSessionUrl.protocol !== 'https:') {
+      return undefined;
+    }
+    if (!endSessionUrl.searchParams.get('client_id') && input.clientId.trim().length > 0) {
+      endSessionUrl.searchParams.set('client_id', input.clientId.trim());
+    }
+    if (!endSessionUrl.searchParams.get('post_logout_redirect_uri')) {
+      const safePath = sanitizeRelativeReturnTo(input.postLogoutRedirectPath, '/');
+      const postLogoutUri = new URL(safePath, input.publicOrigin).toString();
+      endSessionUrl.searchParams.set('post_logout_redirect_uri', postLogoutUri);
+    }
+    return endSessionUrl.toString();
+  } catch {
+    return undefined;
+  }
+}
 
 class UpstreamStatusError extends Error {
   public constructor(
@@ -640,6 +698,10 @@ export function createWitsAuthNextHandler(config: WitsAuthNextHandlerConfig): {
             urlParts.searchParams.get('loginHint') ?? urlParts.searchParams.get('login_hint')
           )?.trim()
         : undefined;
+    const requestedPrompt =
+      config.allowPromptParam !== false
+        ? sanitizeOidcPromptParam(urlParts.searchParams.get('prompt'))
+        : undefined;
 
     const codeVerifier = generateSecureTokenBase64Url(32);
     const codeChallenge = await computeSha256Base64Url(codeVerifier);
@@ -655,6 +717,9 @@ export function createWitsAuthNextHandler(config: WitsAuthNextHandlerConfig): {
     authorizeUrl.searchParams.set('nonce', nonce);
     authorizeUrl.searchParams.set('code_challenge', codeChallenge);
     authorizeUrl.searchParams.set('code_challenge_method', 'S256');
+    if (requestedPrompt) {
+      authorizeUrl.searchParams.set('prompt', requestedPrompt);
+    }
     if (config.authorizeStaticParams) {
       for (const [k, v] of Object.entries(config.authorizeStaticParams)) {
         authorizeUrl.searchParams.set(k, v);
@@ -1260,6 +1325,7 @@ export function createWitsAuthNextHandler(config: WitsAuthNextHandlerConfig): {
 
   async function handlePostLogout(
     request: CookieReadableRequest,
+    publicOrigin: string,
     secureCookie: boolean,
   ): Promise<Response> {
     const accessToken = readRequestCookie(request, config.cookies.accessCookieName);
@@ -1300,9 +1366,30 @@ export function createWitsAuthNextHandler(config: WitsAuthNextHandlerConfig): {
       }
     }
 
+    let logoutRedirectUrl: string | undefined;
+    if (config.getLogoutEndpoint) {
+      try {
+        logoutRedirectUrl = buildSafeEndSessionRedirectUrl({
+          rawLogoutEndpoint: config.getLogoutEndpoint(),
+          clientId: config.getClientId(),
+          postLogoutRedirectPath: config.postLogoutRedirectPath ?? loginPagePath,
+          publicOrigin,
+        });
+      } catch {
+        logoutRedirectUrl = undefined;
+      }
+    }
+
     return jsonResponse(
       200,
-      { data: { loggedOut: true, upstreamRevoked, locallyRevoked } },
+      {
+        data: {
+          loggedOut: true,
+          upstreamRevoked,
+          locallyRevoked,
+          ...(logoutRedirectUrl !== undefined ? { logoutRedirectUrl } : {}),
+        },
+      },
       { 'clear-site-data': clearSiteDataHeader },
       clearSessionCookieHeaders(
         secureCookie,
@@ -1565,7 +1652,7 @@ export function createWitsAuthNextHandler(config: WitsAuthNextHandlerConfig): {
         return handlePostClearStaleSession(request, secureCookie);
       }
       if (routeKey === 'logout') {
-        return handlePostLogout(request, secureCookie);
+        return handlePostLogout(request, publicOrigin, secureCookie);
       }
       return jsonErrorResponse(404, 'NOT_FOUND', `Unknown auth action: ${routeKey}`);
     },

@@ -107,10 +107,15 @@ export interface BffSessionPayload<TUser = UserInfo, TProfile = unknown> {
   readonly impersonation?: BffImpersonationSessionInfo | null | undefined;
 }
 
+export interface LogoutOptions {
+  readonly skipRedirect?: boolean | undefined;
+}
+
 export interface LogoutResult {
   readonly loggedOut: boolean;
   readonly upstreamRevoked: boolean;
   readonly locallyRevoked: boolean;
+  readonly logoutRedirectUrl?: string | undefined;
 }
 
 export interface ClearStaleSessionResult {

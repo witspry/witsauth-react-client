@@ -1387,4 +1387,101 @@ describe('@witsauth/react-client/next BFF kernel, handlers & proxies', () => {
       true,
     );
   });
+
+  it('emits validated RP-Initiated logoutRedirectUrl on POST /api/auth/logout and enforces safe OIDC prompt precedence on GET /api/auth/login', async () => {
+    const handler = createWitsAuthNextHandler({
+      appScope: 'admin',
+      cookies: {
+        accessCookieName: 'adm_acc',
+        refreshCookieName: 'adm_ref',
+        pkceCookieName: 'adm_pkce',
+      },
+      getPublicOrigin: () => PUBLIC_ORIGIN,
+      getCookieSecret: () => SECRET,
+      getClientId: () => 'satvikease-admin-portal',
+      getAuthorizeUrl: () => 'https://idp.example/auth/authorize',
+      getLogoutEndpoint: () => 'https://idp.example/auth/logout',
+      isSecureCookie: () => true,
+      loginPagePath: '/login',
+      postLogoutRedirectPath: '/login',
+      authorizeStaticParams: { prompt: 'login' },
+      revokeSession: async () => ({ upstreamRevoked: true, locallyRevoked: true }),
+    });
+
+    // Server-enforced authorizeStaticParams.prompt='login' overrides client query ?prompt=none
+    const loginRes = await handler.GET(
+      makeRequest(`${PUBLIC_ORIGIN}/api/auth/login?returnTo=/dashboard&prompt=none`),
+      { params: Promise.resolve({ action: ['login'] }) },
+    );
+    expect(loginRes.status).toBe(302);
+    const authUrl = new URL(loginRes.headers.get('location')!);
+    expect(authUrl.searchParams.get('prompt')).toBe('login');
+
+    // POST /api/auth/logout returns clean RP-Initiated logoutRedirectUrl
+    const logoutRes = await handler.POST(
+      makeRequest(`${PUBLIC_ORIGIN}/api/auth/logout`, {
+        method: 'POST',
+        headers: { origin: PUBLIC_ORIGIN },
+        cookies: { adm_acc: 'at_1', adm_ref: 'rt_1' },
+      }),
+      { params: Promise.resolve({ action: ['logout'] }) },
+    );
+    expect(logoutRes.status).toBe(200);
+    const logoutJson = (await logoutRes.json()) as {
+      readonly data: {
+        readonly loggedOut: boolean;
+        readonly upstreamRevoked: boolean;
+        readonly locallyRevoked: boolean;
+        readonly logoutRedirectUrl?: string;
+      };
+    };
+    expect(logoutJson.data.loggedOut).toBe(true);
+    expect(logoutJson.data.logoutRedirectUrl).toBe(
+      `https://idp.example/auth/logout?client_id=satvikease-admin-portal&post_logout_redirect_uri=${encodeURIComponent(`${PUBLIC_ORIGIN}/login`)}`,
+    );
+
+    // Without static prompt override, valid OIDC prompt values forward and invalid combinations are dropped
+    const storefrontHandler = createWitsAuthNextHandler({
+      appScope: 'storefront',
+      cookies: {
+        accessCookieName: 'sf_acc',
+        refreshCookieName: 'sf_ref',
+        pkceCookieName: 'sf_pkce',
+      },
+      getPublicOrigin: () => PUBLIC_ORIGIN,
+      getCookieSecret: () => SECRET,
+      getClientId: () => 'satvikease-storefront',
+      getAuthorizeUrl: () => 'https://idp.example/auth/authorize',
+      getLogoutEndpoint: () => 'javascript:alert(1)',
+      isSecureCookie: () => true,
+      loginPagePath: '/',
+    });
+
+    const validPromptRes = await storefrontHandler.GET(
+      makeRequest(`${PUBLIC_ORIGIN}/api/auth/login?prompt=select_account`),
+      { params: Promise.resolve({ action: ['login'] }) },
+    );
+    expect(new URL(validPromptRes.headers.get('location')!).searchParams.get('prompt')).toBe(
+      'select_account',
+    );
+
+    const invalidPromptRes = await storefrontHandler.GET(
+      makeRequest(`${PUBLIC_ORIGIN}/api/auth/login?prompt=none%20login`),
+      { params: Promise.resolve({ action: ['login'] }) },
+    );
+    expect(new URL(invalidPromptRes.headers.get('location')!).searchParams.get('prompt')).toBeNull();
+
+    // Unsafe non-http(s) getLogoutEndpoint is omitted instead of emitted
+    const unsafeLogoutRes = await storefrontHandler.POST(
+      makeRequest(`${PUBLIC_ORIGIN}/api/auth/logout`, {
+        method: 'POST',
+        headers: { origin: PUBLIC_ORIGIN },
+      }),
+      { params: Promise.resolve({ action: ['logout'] }) },
+    );
+    const unsafeLogoutJson = (await unsafeLogoutRes.json()) as {
+      readonly data: { readonly logoutRedirectUrl?: string };
+    };
+    expect(unsafeLogoutJson.data.logoutRedirectUrl).toBeUndefined();
+  });
 });

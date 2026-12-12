@@ -11,6 +11,7 @@ import type {
   ClearStaleSessionResult,
   ExitImpersonationResult,
   ImpersonationActor,
+  LogoutOptions,
   LogoutResult,
   OAuth2Config,
   TokenInfo,
@@ -27,7 +28,7 @@ export interface AuthContextValue<TUser = UserInfo, TProfile = unknown> extends 
   readonly impersonation: BffImpersonationSessionInfo | null;
   readonly isImpersonated: boolean;
   readonly login: (options?: AuthorizeOptions) => Promise<void>;
-  readonly logout: () => Promise<LogoutResult>;
+  readonly logout: (options?: LogoutOptions) => Promise<LogoutResult>;
   readonly exitImpersonation: () => Promise<ExitImpersonationResult>;
   readonly refreshSession: () => Promise<boolean>;
   readonly clearStaleSession: () => Promise<ClearStaleSessionResult>;
@@ -106,6 +107,25 @@ function normalizeBasePath(path: string | undefined, fallback: string): string {
   return cleaned.length > 0 ? cleaned : fallback;
 }
 
+function parseSafeHttpRedirectUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    return undefined;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return undefined;
+    }
+    return parsed.toString();
+  } catch {
+    return undefined;
+  }
+}
+
 const SpaAuthProvider = <TUser = UserInfo, TProfile = unknown>({
   config,
   children,
@@ -162,9 +182,10 @@ const SpaAuthProvider = <TUser = UserInfo, TProfile = unknown>({
     };
   }, [client]);
 
-  const logout = useCallback(async (): Promise<LogoutResult> => {
+  const logout = useCallback(async (options?: LogoutOptions): Promise<LogoutResult> => {
     setAuthState((prev) => ({ ...prev, isLoading: true }));
     let upstreamRevoked = true;
+    let logoutRedirectUrl: string | undefined;
     try {
       await client.logout();
     } catch (err) {
@@ -182,17 +203,24 @@ const SpaAuthProvider = <TUser = UserInfo, TProfile = unknown>({
           postLogoutUri = new URL(config.logoutRedirectRoute, window.location.origin).toString();
         }
         url.searchParams.set('redirect_uri', postLogoutUri);
+        logoutRedirectUrl = url.toString();
 
-        window.location.assign(url.toString());
+        if (!options?.skipRedirect) {
+          window.location.assign(logoutRedirectUrl);
+        }
       } else if (config.logoutRedirectRoute && typeof window !== 'undefined') {
         const url = new URL(config.logoutRedirectRoute, window.location.origin);
-        window.location.assign(url.toString());
+        logoutRedirectUrl = url.toString();
+        if (!options?.skipRedirect) {
+          window.location.assign(logoutRedirectUrl);
+        }
       }
     }
     return {
       loggedOut: true,
       upstreamRevoked,
       locallyRevoked: true,
+      ...(logoutRedirectUrl !== undefined ? { logoutRedirectUrl } : {}),
     };
   }, [client, config.clientId, config.logoutEndpoint, config.logoutRedirectRoute, config.redirectUri]);
 
@@ -548,11 +576,12 @@ const BffAuthProvider = <TUser = UserInfo, TProfile = unknown>({
     [defaultReturnTo, loginPath],
   );
 
-  const logout = useCallback(async (): Promise<LogoutResult> => {
+  const logout = useCallback(async (options?: LogoutOptions): Promise<LogoutResult> => {
     setSessionState((prev) => ({ ...prev, isLoading: true }));
     let loggedOut = true;
     let upstreamRevoked = true;
     let locallyRevoked = true;
+    let logoutRedirectUrl: string | undefined;
     try {
       const response = await invokeFetch(`${bffBasePath}/logout`, {
         method: 'POST',
@@ -569,12 +598,14 @@ const BffAuthProvider = <TUser = UserInfo, TProfile = unknown>({
             readonly loggedOut?: unknown;
             readonly upstreamRevoked?: unknown;
             readonly locallyRevoked?: unknown;
+            readonly logoutRedirectUrl?: unknown;
           };
         };
         const data = json.data;
         loggedOut = data?.loggedOut !== false;
         upstreamRevoked = data?.upstreamRevoked !== false;
         locallyRevoked = data?.locallyRevoked !== false;
+        logoutRedirectUrl = parseSafeHttpRedirectUrl(data?.logoutRedirectUrl);
       }
     } catch {
       loggedOut = false;
@@ -588,11 +619,20 @@ const BffAuthProvider = <TUser = UserInfo, TProfile = unknown>({
         profile: null,
         impersonation: null,
       });
-      if (config.logoutRedirectRoute && typeof window !== 'undefined') {
-        window.location.assign(sanitizeRelativeReturnTo(config.logoutRedirectRoute, '/'));
+      if (!options?.skipRedirect && typeof window !== 'undefined') {
+        if (logoutRedirectUrl) {
+          window.location.assign(logoutRedirectUrl);
+        } else if (config.logoutRedirectRoute) {
+          window.location.assign(sanitizeRelativeReturnTo(config.logoutRedirectRoute, '/'));
+        }
       }
     }
-    return { loggedOut, upstreamRevoked, locallyRevoked };
+    return {
+      loggedOut,
+      upstreamRevoked,
+      locallyRevoked,
+      ...(logoutRedirectUrl !== undefined ? { logoutRedirectUrl } : {}),
+    };
   }, [bffBasePath, config.logoutRedirectRoute, invokeFetch]);
 
   const exitImpersonation = useCallback(async (): Promise<ExitImpersonationResult> => {
